@@ -2,15 +2,17 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """HCCL adapters for upstream vLLM's dense NCCL weight-transfer engines.
 
-Reload lifecycle, multi-source broadcast planning (``trainer_init``,
-``_broadcast_plan``, ``send_weights``, ``_send_update``), metadata checks and
-the worker init payload stay upstream. Only NPU operations, the HCCL rendezvous
-and the legacy per-update packed wire parameters are local. The packed
-producer/consumer and the layerwise cross-chunk behaviour are unchanged.
+The upstream trainer owns the handshake, manifest, multi-source broadcast
+planning (``trainer_init``, ``_broadcast_plan``, ``send_weights``,
+``_send_update``) and send loop. Workers reuse the reload lifecycle and load
+planner with HCCL broadcasts, NPU streams and per-``(model, src)`` metadata
+caching.
 """
 
 import sys
+from copy import copy
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
@@ -45,6 +47,18 @@ from vllm_ascend.distributed.weight_transfer.packed_tensor import (
     packed_broadcast_producer,
 )
 
+try:
+    from vllm.distributed.weight_transfer.nccl_common import build_manifest, check_manifest, parse_metadata
+except ImportError:
+    # TODO: Drop the private helpers and local decoder once the oldest supported
+    # vLLM exposes the manifest API in nccl_common (missing in v0.36.0).
+    from vllm.distributed.weight_transfer.nccl_engine import _check_manifest as check_manifest
+    from vllm.distributed.weight_transfer.nccl_engine import _manifest as build_manifest
+
+    def parse_metadata(payload: list[tuple[str, str, list[int]]]) -> list[ParamMeta]:
+        return [ParamMeta(name, getattr(torch, dtype), tuple(shape)) for name, dtype, shape in payload]
+
+
 if TYPE_CHECKING:
     from vllm_ascend.distributed.device_communicators.pyhccl import PyHcclCommunicator
 
@@ -57,9 +71,6 @@ class HCCLTrainerInitInfo(NCCLTrainerInitInfo):
 
     def __post_init__(self) -> None:
         _validate_packed_params(self)
-        # Temporary guard until PR #28174 adds dense HCCL use_load_plan support.
-        if self.use_load_plan:
-            raise NotImplementedError("HCCL weight transfer does not support use_load_plan")
 
 
 @dataclass
@@ -90,8 +101,6 @@ class HCCLWeightTransferEngine(NCCLWeightTransferEngine):
 
     init_info_cls = HCCLWeightTransferInitInfo
     update_info_cls = HCCLWeightTransferUpdateInfo
-    # Tests and alternate HCCL transports can swap the group constructor.
-    _stateless_init_process_group = staticmethod(hccl_common.stateless_init_process_group)
 
     def init_transfer_engine(self, init_info: HCCLWeightTransferInitInfo) -> None:  # type: ignore[override]
         """Open the trainer<->worker HCCL group and remember the wire params.
@@ -100,13 +109,6 @@ class HCCLWeightTransferEngine(NCCLWeightTransferEngine):
         from "left to the update", which is what legacy trainers rely on.
         """
         self.shutdown()
-        # Assign a fresh dict rather than calling clear() so
-        # SparseHCCLWeightTransferEngine can delegate here without having run
-        # NCCLWeightTransferEngine.__init__.
-        self._last_update_info = {}
-        # Temporary guard until PR #28174 adds dense HCCL use_load_plan support.
-        if init_info.use_load_plan:
-            raise NotImplementedError("HCCL weight transfer does not support use_load_plan")
         if (
             isinstance(init_info.rank_offset, bool)
             or not isinstance(init_info.rank_offset, int)
@@ -122,7 +124,9 @@ class HCCLWeightTransferEngine(NCCLWeightTransferEngine):
                 f"HCCL weight transfer world_size ({init_info.world_size!r}) must be an integer exceeding "
                 f"rank_offset ({init_info.rank_offset!r}) so at least one worker joins"
             )
-        self._init_info = init_info
+        # Keep the wire settings without retaining the raw manifest or mutating the caller's input.
+        self._init_info = copy(init_info)
+        self._init_info.metadata = None
         self.rank_offset = init_info.rank_offset
         # Preserve the parent's handshake attributes, resetting omitted values
         # on re-init. _wire_params still supports legacy per-update overrides.
@@ -135,19 +139,21 @@ class HCCLWeightTransferEngine(NCCLWeightTransferEngine):
         self.packed_num_buffers = (
             init_info.packed_num_buffers if init_info.packed_num_buffers is not None else DEFAULT_PACKED_NUM_BUFFERS
         )
-        # Unique rank across data-parallel groups; the trainer occupies the
-        # ranks before `rank_offset`.
-        parallel = self.parallel_config
-        rank = parallel.data_parallel_index * parallel.world_size + parallel.rank + init_info.rank_offset
-        with torch.npu.device(self.device):
-            group = self._stateless_init_process_group(
-                init_info.master_address,
-                init_info.master_port,
-                rank,
-                init_info.world_size,
-                device=torch.accelerator.current_device_index(),
-            )
-            self.model_update_group = group
+        self.model_update_group = hccl_common.worker_init_process_group(init_info, self.parallel_config, self.device)
+        # A refusal must reach the trainer after rendezvous, before start_reload
+        # changes the live model. The inherited start_weight_update builds the plan.
+        if init_info.use_load_plan:
+            try:
+                from vllm.model_executor.model_loader.reload import check_plannable
+
+                if not init_info.metadata:
+                    raise ValueError("HCCL use_load_plan requires metadata from the trainer")
+                check_plannable(self._default_model)
+                self._plan_metadata = parse_metadata(init_info.metadata)
+                self._plan_manifest = build_manifest(self._plan_metadata)
+            except Exception:
+                self.shutdown()
+                raise
 
     def _wire_params(self, update: HCCLWeightTransferUpdateInfo) -> dict[str, Any]:
         """Resolve the packed wire params for one update.
@@ -171,41 +177,57 @@ class HCCLWeightTransferEngine(NCCLWeightTransferEngine):
         return params
 
     def receive_weights(self, update_info: HCCLWeightTransferUpdateInfo) -> None:  # type: ignore[override]
-        """Receive one round over the NPU data plane and load it layerwise."""
+        """Receive a checkpoint update, using the target's plan when available."""
         if self.model_update_group is None:
             raise RuntimeError("HCCL weight transfer not initialized. Call init_transfer_engine() first.")
         src = update_info.src
         if isinstance(src, bool) or not isinstance(src, int) or not 0 <= src < self.rank_offset:
             raise ValueError(f"HCCL update src must be a sender rank in [0, {self.rank_offset}), got {src!r}.")
         params = self._wire_params(update_info)
-        # Upstream main omits unchanged metadata after the first update. Keep
-        # the cache keyed by (model, src), while resolving this round's wire
-        # params above independently of the cached parameter metadata.
-        key = (self.model, src)
-        effective_info: NCCLWeightTransferUpdateInfo = update_info
+        model = self.model
+        # Upstream omits unchanged metadata after the first update. Keep the
+        # cache keyed by (model, src), while resolving this round's wire params
+        # above independently of cached tensor metadata.
+        key = (model, src)
+        info: NCCLWeightTransferUpdateInfo = (
+            update_info if update_info.names else self._last_update_info.get(key, update_info)
+        )
+        load_weights = model.load_weights
+        plan = self._plan if model is self._default_model else None
+        if plan is not None:
+            from vllm.model_executor.model_loader.reload import load_planned
+
+            assert self._plan_manifest is not None
+            check_manifest(
+                self._plan_manifest,
+                (
+                    (name, getattr(torch, dtype), shape)
+                    for name, dtype, shape in zip(info.names, info.dtype_names, info.shapes)
+                ),
+            )
+            load_weights = partial(load_planned, model, plan)
         if update_info.names:
             self._last_update_info[key] = update_info
-        else:
-            effective_info = self._last_update_info.get(key, update_info)
 
         # The worker is handed an explicit NPU device, so bind it before touching
         # any stream: the packed helpers resolve the ambient device.
         with torch.npu.device(self.device):
-            metadata = zip(effective_info.names, effective_info.shapes, effective_info.dtype_names)
+            metadata = zip(info.names, info.shapes, info.dtype_names)
             if params["packed"]:
                 packed_broadcast_consumer(
                     iterator=((name, (shape, getattr(torch, dtype))) for name, shape, dtype in metadata),
                     group=self.model_update_group,
                     src=src,
-                    post_unpack_func=self.model.load_weights,
+                    post_unpack_func=load_weights,
                     buffer_size_bytes=params["packed_buffer_size_bytes"],
                     num_buffers=params["packed_num_buffers"],
+                    load_plan=plan,
                 )
             else:
                 for name, shape, dtype in metadata:
                     weight = torch.empty(shape, dtype=getattr(torch, dtype), device=self.device)
                     self.model_update_group.broadcast(weight, src=src, stream=torch.npu.current_stream())
-                    self.model.load_weights([(name, weight)])
+                    load_weights([(name, weight)])
                     # Allocation, broadcast, load_weights, and release stay on current_stream
                     # (FIFO stream order), matching upstream NCCLWeightTransferEngine without
                     # per-tensor host sync while releasing each buffer before the next empty().
@@ -218,6 +240,10 @@ class HCCLWeightTransferEngine(NCCLWeightTransferEngine):
             super().update_weights(update_info)
 
     def shutdown(self) -> None:
+        # Plans retain views of live model storage. Never carry them across sessions.
+        self._plan = self._plan_metadata = self._plan_manifest = None
+        if hasattr(self, "_last_update_info"):
+            self._last_update_info.clear()
         # PyHcclCommunicator releases its comm through `close()`, not `destroy()`.
         group, self.model_update_group = getattr(self, "model_update_group", None), None
         if group is not None:
@@ -276,7 +302,10 @@ class HCCLTrainerWeightTransferEngine(NCCLTrainerWeightTransferEngine):
         if self._state != "ready":
             raise RuntimeError(f"HCCL trainer is {self._state}; create a new engine before sending again")
         try:
-            super().send_weights()
+            # Non-senders participate in upstream's source gathers without
+            # entering _broadcast. Bind their device for those collectives too.
+            with torch.npu.device(self.device):
+                super().send_weights()
         except BaseException:
             self._state = "failed"
             self._release_group()
